@@ -1,0 +1,92 @@
+name: Post validation report
+
+# Second half of validate.yml. That workflow runs on `pull_request`, where a fork
+# PR only ever gets a read-only token, so it cannot comment or label. This one
+# runs on `workflow_run`, in the context of the base repo, with a token that can.
+#
+# Because it has write access, it never checks out or runs anything from the PR.
+# The artifact is treated as untrusted data: the PR number is checked to be a
+# number and to belong to the commit that was validated, and the report is only
+# ever used as a comment body.
+
+on:
+  workflow_run:
+    workflows: ['Validate submissions']
+    types: [completed]
+
+permissions:
+  actions: read
+  pull-requests: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+
+    steps:
+      - name: Fetch the report
+        uses: actions/download-artifact@v4
+        with:
+          name: validation-report
+          path: artifact
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Resolve the PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          number=$(tr -d '[:space:]' < artifact/pr-number.txt)
+          if ! [[ "$number" =~ ^[0-9]+$ ]]; then
+            echo "::error::pr-number.txt does not hold a PR number"
+            exit 1
+          fi
+
+          # The number comes from the PR's own run, so don't take its word for it:
+          # only post if that PR's head is the commit this run validated. A
+          # mismatch also means a newer push is being validated, whose report
+          # will replace this one anyway.
+          actual=$(gh api "repos/$GH_REPO/pulls/$number" --jq .head.sha)
+          if [ "$actual" != "$HEAD_SHA" ]; then
+            echo "PR #$number is at $actual, this run validated $HEAD_SHA — skipping."
+            exit 0
+          fi
+
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+
+      - name: Find the previous report
+        if: steps.pr.outputs.number != ''
+        id: find
+        uses: peter-evans/find-comment@v3
+        with:
+          issue-number: ${{ steps.pr.outputs.number }}
+          comment-author: github-actions[bot]
+          body-includes: '## Theme validation'
+
+      - name: Post the report
+        if: steps.pr.outputs.number != '' && hashFiles('artifact/report.md') != ''
+        uses: peter-evans/create-or-update-comment@v4
+        with:
+          issue-number: ${{ steps.pr.outputs.number }}
+          comment-id: ${{ steps.find.outputs.comment-id }}
+          body-path: artifact/report.md
+          edit-mode: replace
+
+      - name: Label themes that need a closer look
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          if grep -q 'Needs a human glance' artifact/report.md 2>/dev/null; then
+            gh label create needs-review --color fbca04 \
+              --description "Ships exec directives or scripts — look before merging" --force
+            gh pr edit "$PR_NUMBER" --add-label needs-review
+          fi
