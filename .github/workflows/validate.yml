@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: validate-${{ github.event.pull_request.number }}
@@ -45,33 +44,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node src/validate.js --report report.md ${{ steps.changed.outputs.files }}
 
-      # Everything below runs even when validation failed — that is exactly when
-      # the author most needs to see the report.
-      - name: Find the previous report
+      # The report is posted by report.yml, not here. A `pull_request` run from a
+      # fork gets a read-only token whatever `permissions` says, so this job can't
+      # comment or label. It hands the report over as an artifact instead; this
+      # runs even when validation failed — that is exactly when the author most
+      # needs to see the report.
+      - name: Record the PR number
         if: always()
-        id: find
-        uses: peter-evans/find-comment@v3
-        with:
-          issue-number: ${{ github.event.pull_request.number }}
-          comment-author: github-actions[bot]
-          body-includes: '## Theme validation'
+        run: echo "${{ github.event.pull_request.number }}" > pr-number.txt
 
-      - name: Post the report
-        if: always() && hashFiles('report.md') != ''
-        uses: peter-evans/create-or-update-comment@v4
-        with:
-          issue-number: ${{ github.event.pull_request.number }}
-          comment-id: ${{ steps.find.outputs.comment-id }}
-          body-path: report.md
-          edit-mode: replace
-
-      - name: Label themes that need a closer look
+      - name: Hand the report to the report workflow
         if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          if grep -q 'Needs a human glance' report.md 2>/dev/null; then
-            gh label create needs-review --color fbca04 \
-              --description "Ships exec directives or scripts — look before merging" --force
-            gh pr edit "${{ github.event.pull_request.number }}" --add-label needs-review
-          fi
+        uses: actions/upload-artifact@v4
+        with:
+          name: validation-report
+          path: |
+            report.md
+            pr-number.txt
+          retention-days: 7
